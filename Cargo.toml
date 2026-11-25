@@ -1,10 +1,18 @@
 [package]
 name = "rennari"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Rust client and server for the Rennari protocol"
 license = "MIT"
 repository = "https://github.com/thomas666-beast/rennari-rs"
+
+[lib]
+name = "rennari"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rennari"
+path = "src/main.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use crate::protocol::{DEFAULT_MAX_BYTES, Frame, ProtocolError, Serializer, decode, encode};
+use crate::protocol::{
+    decode, encode, Frame, ProtocolError, Serializer, DEFAULT_MAX_BYTES,
+};
 
 pub type ClientHandler = Arc<dyn Fn(Value) + Send + Sync>;
 
@@ -67,32 +69,75 @@ impl Client {
     }
 
     pub async fn on(&self, event: &str, handler: ClientHandler) {
-        let mut s = self.state.lock().await;
-        s.handlers
+        let mut state = self.state.lock().await;
+
+        state
+            .handlers
             .entry("/".to_string())
             .or_default()
             .insert(event.to_string(), handler);
     }
 
-    pub async fn on_namespace(&self, nsp: &str, event: &str, handler: ClientHandler) {
-        let mut s = self.state.lock().await;
-        s.handlers
-            .entry(nsp.to_string())
+    /// Register a closure:
+    ///
+    /// client.on_fn("chat", |payload| println!("{payload}")).await;
+    pub async fn on_fn<F>(&self, event: &str, handler: F)
+    where
+        F: Fn(Value) + Send + Sync + 'static,
+    {
+        self.on(event, Arc::new(handler)).await;
+    }
+
+    pub async fn on_namespace(
+        &self,
+        namespace: &str,
+        event: &str,
+        handler: ClientHandler,
+    ) {
+        let mut state = self.state.lock().await;
+
+        state
+            .handlers
+            .entry(namespace.to_string())
             .or_default()
             .insert(event.to_string(), handler);
     }
 
-    pub async fn connect(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn connect(
+        &mut self,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.tx.is_some()
+            && self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| !reader.is_finished())
+        {
+            return Err("already connected".into());
+        }
+
         let mut request = self.url.as_str().into_client_request()?;
-        for (k, v) in &self.options.extra_headers {
+
+        for (key, value) in &self.options.extra_headers {
             request.headers_mut().insert(
-                k.parse::<http::header::HeaderName>()?,
-                v.parse::<http::header::HeaderValue>()?,
+                key.parse::<http::header::HeaderName>()?,
+                value.parse::<http::header::HeaderValue>()?,
             );
         }
 
-        let (ws, _) = connect_async(request).await?;
-        let (mut sink, mut stream) = ws.split();
+        let (websocket, _) =
+            connect_async(request).await.map_err(|error| match error {
+                tokio_tungstenite::tungstenite::Error::Http(response) => {
+                    format!(
+                        "server refused the connection (HTTP {}); \
+                         check the URL and token",
+                        response.status().as_u16()
+                    )
+                }
+                other => other.to_string(),
+            })?;
+
+        let (mut sink, mut stream) = websocket.split();
+
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         let writer = tokio::spawn(async move {
@@ -101,6 +146,7 @@ impl Client {
                     break;
                 }
             }
+
             let _ = sink.close().await;
         });
 
@@ -109,14 +155,25 @@ impl Client {
         let max_bytes = self.options.max_bytes;
 
         let reader = tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
-                let Ok(msg) = msg else { break };
-                if let Message::Binary(bytes) = msg
+            while let Some(message) = stream.next().await {
+                let Ok(message) = message else {
+                    break;
+                };
+
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+
+                if let Message::Binary(bytes) = message
                     && let Ok(frame) = decode(&bytes, serializer, max_bytes)
                 {
                     dispatch_frame(state.clone(), frame).await;
                 }
             }
+
+            // Fail waiting acknowledgements when the connection disappears.
+            state.lock().await.pending.clear();
+
             let _ = writer.await;
         });
 
@@ -124,16 +181,24 @@ impl Client {
         self.reader = Some(reader);
 
         let namespaces: Vec<String> = {
-            let s = self.state.lock().await;
-            s.handlers
+            let state = self.state.lock().await;
+
+            state
+                .handlers
                 .keys()
-                .filter(|k| k.as_str() != "/")
+                .filter(|name| name.as_str() != "/")
                 .cloned()
                 .collect()
         };
-        for nsp in namespaces {
-            let frame = Frame::new("rennari_nsp", serde_json::json!({"name": nsp}));
+
+        for namespace in namespaces {
+            let frame = Frame::new(
+                "rennari_nsp",
+                serde_json::json!({ "name": namespace }),
+            );
+
             let bytes = encode(&frame, self.options.serializer)?;
+
             let _ = tx.send(bytes);
         }
 
@@ -144,25 +209,39 @@ impl Client {
         if let Some(tx) = self.tx.take() {
             drop(tx);
         }
+
         if let Some(reader) = self.reader.take() {
-            reader.abort();
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), reader).await;
         }
+
+        self.state.lock().await.pending.clear();
     }
 
-    pub async fn emit(&self, event: &str, payload: Value) -> Result<(), ProtocolError> {
+    pub async fn emit(
+        &self,
+        event: &str,
+        payload: Value,
+    ) -> Result<(), ProtocolError> {
         self.emit_namespace("/", event, payload).await
     }
 
     pub async fn emit_namespace(
         &self,
-        nsp: &str,
+        namespace: &str,
         event: &str,
         payload: Value,
     ) -> Result<(), ProtocolError> {
-        let tx = self.tx.as_ref().ok_or(ProtocolError::EmptyInput)?;
-        let frame = Frame::new(event, payload).with_namespace(nsp);
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(ProtocolError::NotConnected)?;
+
+        let frame = Frame::new(event, payload).with_namespace(namespace);
         let bytes = encode(&frame, self.options.serializer)?;
-        tx.send(bytes).map_err(|_| ProtocolError::EmptyInput)
+
+        tx.send(bytes)
+            .map_err(|_| ProtocolError::NotConnected)
     }
 
     pub async fn emit_with_ack(
@@ -175,45 +254,68 @@ impl Client {
 
     pub async fn emit_with_ack_namespace(
         &self,
-        nsp: &str,
+        namespace: &str,
         event: &str,
         payload: Value,
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let tx = self
             .tx
             .as_ref()
-            .ok_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from("not connected"))?
+            .ok_or_else(|| {
+                Box::<dyn std::error::Error + Send + Sync>::from(
+                    "not connected",
+                )
+            })?
             .clone();
 
+        // Reuse the same protocol id for every retry.
+        let id = {
+            let mut state = self.state.lock().await;
+
+            state.next_id += 1;
+            state.next_id
+        };
+
+        let frame = Frame::new(event, payload)
+            .with_id(id)
+            .with_namespace(namespace);
+
+        let bytes = encode(&frame, self.options.serializer)?;
+
         let mut attempts = 0;
+
         loop {
             attempts += 1;
-            let id = {
-                let mut s = self.state.lock().await;
-                s.next_id += 1;
-                s.next_id
-            };
+
             let (ack_tx, ack_rx) = oneshot::channel();
-            {
-                let mut s = self.state.lock().await;
-                s.pending.insert(id, ack_tx);
-            }
-            let frame = Frame::new(event, payload.clone())
-                .with_id(id)
-                .with_namespace(nsp);
-            let bytes = encode(&frame, self.options.serializer)?;
-            if tx.send(bytes).is_err() {
+
+            self.state.lock().await.pending.insert(id, ack_tx);
+
+            if tx.send(bytes.clone()).is_err() {
+                self.state.lock().await.pending.remove(&id);
+
                 return Err("not connected".into());
             }
 
-            match tokio::time::timeout(self.options.ack_timeout, ack_rx).await {
+            match tokio::time::timeout(
+                self.options.ack_timeout,
+                ack_rx,
+            )
+            .await
+            {
                 Ok(Ok(value)) => return Ok(value),
-                Ok(Err(_)) => return Err("ack channel closed".into()),
+
+                Ok(Err(_)) => {
+                    return Err("connection closed before ack".into());
+                }
+
                 Err(_) => {
-                    let mut s = self.state.lock().await;
-                    s.pending.remove(&id);
+                    self.state.lock().await.pending.remove(&id);
+
                     if attempts > self.options.retries {
-                        return Err(format!("ack timeout for '{event}'").into());
+                        return Err(
+                            format!("ack timeout for '{event}'").into()
+                        );
                     }
                 }
             }
@@ -230,60 +332,85 @@ impl Client {
 }
 
 async fn dispatch_frame(state: Arc<Mutex<State>>, frame: Frame) {
-    if let Some(off) = frame.offset {
-        let mut s = state.lock().await;
-        if off > s.last_offset {
-            s.last_offset = off;
+    if let Some(offset) = frame.offset {
+        let mut state = state.lock().await;
+
+        if offset > state.last_offset {
+            state.last_offset = offset;
         }
     }
 
     if frame.event == "rennari_session" {
-        if let Some(sid) = frame.data.get("id").and_then(|v| v.as_str()) {
-            let mut s = state.lock().await;
-            s.session_id = Some(sid.to_string());
+        if let Some(session_id) =
+            frame.data.get("id").and_then(|value| value.as_str())
+        {
+            state.lock().await.session_id = Some(session_id.to_string());
         }
-        return;
-    }
-    if frame.event == "rennari_nsp_ok" {
-        return;
-    }
-    if frame.event == "rennari_resumed" {
-        if let Some(sid) = frame.data.get("session_id").and_then(|v| v.as_str()) {
-            let mut s = state.lock().await;
-            s.session_id = Some(sid.to_string());
-        }
-        return;
-    }
-    if frame.event == "rennari_resume_failed" {
-        let mut s = state.lock().await;
-        s.session_id = None;
-        s.last_offset = -1;
-        return;
-    }
-    if frame.event == "rennari_ack" {
-        if let Some(id) = frame.data.get("id").and_then(|v| v.as_i64()) {
-            let mut s = state.lock().await;
-            if let Some(tx) = s.pending.remove(&id) {
-                let _ = tx.send(frame.data.clone());
-            }
-        }
+
         return;
     }
 
-    let nsp = if frame.namespace.is_empty() {
+    if frame.event == "rennari_nsp_ok" {
+        return;
+    }
+
+    if frame.event == "rennari_resumed" {
+        if let Some(session_id) = frame
+            .data
+            .get("session_id")
+            .and_then(|value| value.as_str())
+        {
+            state.lock().await.session_id = Some(session_id.to_string());
+        }
+
+        return;
+    }
+
+    if frame.event == "rennari_resume_failed" {
+        let mut state = state.lock().await;
+
+        state.session_id = None;
+        state.last_offset = -1;
+
+        return;
+    }
+
+    if frame.event == "rennari_ack" {
+        if let Some(id) =
+            frame.data.get("id").and_then(|value| value.as_i64())
+        {
+            let mut state = state.lock().await;
+
+            if let Some(sender) = state.pending.remove(&id) {
+                let _ = sender.send(frame.data.clone());
+            }
+        }
+
+        return;
+    }
+
+    let namespace = if frame.namespace.is_empty() {
         "/".to_string()
     } else {
         frame.namespace.clone()
     };
 
     let handler = {
-        let s = state.lock().await;
-        s.handlers
-            .get(&nsp)
-            .and_then(|m| m.get(&frame.event))
+        let state = state.lock().await;
+
+        state
+            .handlers
+            .get(&namespace)
+            .and_then(|handlers| handlers.get(&frame.event))
             .cloned()
     };
-    if let Some(h) = handler {
-        h(frame.data);
+
+    if let Some(handler) = handler {
+        let data = frame.data;
+
+        // A panicking application callback must not stop the reader.
+        let _ = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| handler(data)),
+        );
     }
 }
