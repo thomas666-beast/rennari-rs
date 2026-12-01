@@ -4,14 +4,12 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use crate::protocol::{
-    decode, encode, Frame, ProtocolError, Serializer, DEFAULT_MAX_BYTES,
-};
+use crate::protocol::{DEFAULT_MAX_BYTES, Frame, ProtocolError, Serializer, decode, encode};
 
 pub type ClientHandler = Arc<dyn Fn(Value) + Send + Sync>;
 
@@ -88,12 +86,7 @@ impl Client {
         self.on(event, Arc::new(handler)).await;
     }
 
-    pub async fn on_namespace(
-        &self,
-        namespace: &str,
-        event: &str,
-        handler: ClientHandler,
-    ) {
+    pub async fn on_namespace(&self, namespace: &str, event: &str, handler: ClientHandler) {
         let mut state = self.state.lock().await;
 
         state
@@ -103,9 +96,7 @@ impl Client {
             .insert(event.to_string(), handler);
     }
 
-    pub async fn connect(
-        &mut self,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn connect(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self.tx.is_some()
             && self
                 .reader
@@ -124,17 +115,16 @@ impl Client {
             );
         }
 
-        let (websocket, _) =
-            connect_async(request).await.map_err(|error| match error {
-                tokio_tungstenite::tungstenite::Error::Http(response) => {
-                    format!(
-                        "server refused the connection (HTTP {}); \
+        let (websocket, _) = connect_async(request).await.map_err(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                format!(
+                    "server refused the connection (HTTP {}); \
                          check the URL and token",
-                        response.status().as_u16()
-                    )
-                }
-                other => other.to_string(),
-            })?;
+                    response.status().as_u16()
+                )
+            }
+            other => other.to_string(),
+        })?;
 
         let (mut sink, mut stream) = websocket.split();
 
@@ -192,10 +182,7 @@ impl Client {
         };
 
         for namespace in namespaces {
-            let frame = Frame::new(
-                "rennari_nsp",
-                serde_json::json!({ "name": namespace }),
-            );
+            let frame = Frame::new("rennari_nsp", serde_json::json!({ "name": namespace }));
 
             let bytes = encode(&frame, self.options.serializer)?;
 
@@ -211,18 +198,13 @@ impl Client {
         }
 
         if let Some(reader) = self.reader.take() {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(500), reader).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), reader).await;
         }
 
         self.state.lock().await.pending.clear();
     }
 
-    pub async fn emit(
-        &self,
-        event: &str,
-        payload: Value,
-    ) -> Result<(), ProtocolError> {
+    pub async fn emit(&self, event: &str, payload: Value) -> Result<(), ProtocolError> {
         self.emit_namespace("/", event, payload).await
     }
 
@@ -232,16 +214,12 @@ impl Client {
         event: &str,
         payload: Value,
     ) -> Result<(), ProtocolError> {
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or(ProtocolError::NotConnected)?;
+        let tx = self.tx.as_ref().ok_or(ProtocolError::NotConnected)?;
 
         let frame = Frame::new(event, payload).with_namespace(namespace);
         let bytes = encode(&frame, self.options.serializer)?;
 
-        tx.send(bytes)
-            .map_err(|_| ProtocolError::NotConnected)
+        tx.send(bytes).map_err(|_| ProtocolError::NotConnected)
     }
 
     pub async fn emit_with_ack(
@@ -261,11 +239,7 @@ impl Client {
         let tx = self
             .tx
             .as_ref()
-            .ok_or_else(|| {
-                Box::<dyn std::error::Error + Send + Sync>::from(
-                    "not connected",
-                )
-            })?
+            .ok_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from("not connected"))?
             .clone();
 
         // Reuse the same protocol id for every retry.
@@ -297,12 +271,7 @@ impl Client {
                 return Err("not connected".into());
             }
 
-            match tokio::time::timeout(
-                self.options.ack_timeout,
-                ack_rx,
-            )
-            .await
-            {
+            match tokio::time::timeout(self.options.ack_timeout, ack_rx).await {
                 Ok(Ok(value)) => return Ok(value),
 
                 Ok(Err(_)) => {
@@ -313,9 +282,7 @@ impl Client {
                     self.state.lock().await.pending.remove(&id);
 
                     if attempts > self.options.retries {
-                        return Err(
-                            format!("ack timeout for '{event}'").into()
-                        );
+                        return Err(format!("ack timeout for '{event}'").into());
                     }
                 }
             }
@@ -341,9 +308,7 @@ async fn dispatch_frame(state: Arc<Mutex<State>>, frame: Frame) {
     }
 
     if frame.event == "rennari_session" {
-        if let Some(session_id) =
-            frame.data.get("id").and_then(|value| value.as_str())
-        {
+        if let Some(session_id) = frame.data.get("id").and_then(|value| value.as_str()) {
             state.lock().await.session_id = Some(session_id.to_string());
         }
 
@@ -376,9 +341,7 @@ async fn dispatch_frame(state: Arc<Mutex<State>>, frame: Frame) {
     }
 
     if frame.event == "rennari_ack" {
-        if let Some(id) =
-            frame.data.get("id").and_then(|value| value.as_i64())
-        {
+        if let Some(id) = frame.data.get("id").and_then(|value| value.as_i64()) {
             let mut state = state.lock().await;
 
             if let Some(sender) = state.pending.remove(&id) {
@@ -409,8 +372,6 @@ async fn dispatch_frame(state: Arc<Mutex<State>>, frame: Frame) {
         let data = frame.data;
 
         // A panicking application callback must not stop the reader.
-        let _ = std::panic::catch_unwind(
-            std::panic::AssertUnwindSafe(|| handler(data)),
-        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(data)));
     }
 }
